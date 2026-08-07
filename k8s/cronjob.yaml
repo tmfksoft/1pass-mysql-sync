@@ -3,12 +3,12 @@ kind: ServiceAccount
 metadata:
   name: 1pass-mysql-sync
 ---
-# Grants read/write on Secrets in this namespace only, so the generated
-# `mysql-<username>` secrets can be created/updated here. If any 1Password
-# item sets a "namespace" field pointing elsewhere, replace this Role +
-# RoleBinding pair with a ClusterRole + ClusterRoleBinding of the same rules.
+# Grants read/write on Secrets cluster-wide, since 1Password items can set a
+# "namespace" field targeting any namespace. If every synced user's secret
+# always lands in this CronJob's own namespace, narrow this to a Role +
+# RoleBinding scoped to that namespace instead.
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: ClusterRole
 metadata:
   name: 1pass-mysql-sync-secrets
 rules:
@@ -17,14 +17,15 @@ rules:
     verbs: ["get", "create", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
+kind: ClusterRoleBinding
 metadata:
   name: 1pass-mysql-sync-secrets
 subjects:
   - kind: ServiceAccount
     name: 1pass-mysql-sync
+    namespace: default # must match the namespace this manifest is applied into
 roleRef:
-  kind: Role
+  kind: ClusterRole
   name: 1pass-mysql-sync-secrets
   apiGroup: rbac.authorization.k8s.io
 ---

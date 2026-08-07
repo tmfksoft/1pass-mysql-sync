@@ -70,10 +70,11 @@ behaviour above.
 Connectivity uses the standard kubeconfig resolution (`KubeConfig#loadFromDefault`):
 in-cluster service account credentials when run as the `CronJob`, or your local
 kubeconfig when run with `npm run dev`. The `ServiceAccount` needs `get`,
-`create`, and `update` on `secrets` — see the `Role`/`RoleBinding` in
-[k8s/cronjob.yaml](k8s/cronjob.yaml). That default Role only covers the
-CronJob's own namespace; if any item's `namespace` field targets a different
-namespace, replace it with a `ClusterRole`/`ClusterRoleBinding` instead.
+`create`, and `update` on `secrets` — see the `ClusterRole`/`ClusterRoleBinding`
+in [k8s/cronjob.yaml](k8s/cronjob.yaml), which grants that cluster-wide since
+items can target any namespace via `namespace`. If every user's secret always
+lands in the CronJob's own namespace, narrow it to a `Role`/`RoleBinding`
+scoped to that namespace instead.
 
 ## Local development
 
