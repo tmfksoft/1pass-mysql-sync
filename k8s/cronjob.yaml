@@ -1,3 +1,33 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: 1pass-mysql-sync
+---
+# Grants read/write on Secrets in this namespace only, so the generated
+# `mysql-<username>` secrets can be created/updated here. If any 1Password
+# item sets a "namespace" field pointing elsewhere, replace this Role +
+# RoleBinding pair with a ClusterRole + ClusterRoleBinding of the same rules.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: 1pass-mysql-sync-secrets
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: 1pass-mysql-sync-secrets
+subjects:
+  - kind: ServiceAccount
+    name: 1pass-mysql-sync
+roleRef:
+  kind: Role
+  name: 1pass-mysql-sync-secrets
+  apiGroup: rbac.authorization.k8s.io
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -11,6 +41,7 @@ spec:
       template:
         spec:
           restartPolicy: Never
+          serviceAccountName: 1pass-mysql-sync
           containers:
             - name: 1pass-mysql-sync
               image: ghcr.io/tmfksoft/1pass-mysql-sync:latest
@@ -26,6 +57,18 @@ spec:
                   value: "%"
                 - name: MYSQL_SSL
                   value: "false"
+                # Optional: mirror synced users into `mysql-<username>` Secrets.
+                # - name: K8S_SYNC_SECRETS
+                #   value: "true"
+                # - name: K8S_DEFAULT_NAMESPACE
+                #   value: "default"
+                # SECRET_* vars are copied into every generated Secret (prefix stripped),
+                # letting the Secret point apps at a different host/port than the one
+                # this job uses to connect, e.g. an in-cluster Service DNS name.
+                # - name: SECRET_MYSQL_HOST
+                #   value: "mariadb.databases.svc.cluster.local"
+                # - name: SECRET_MYSQL_PORT
+                #   value: "3306"
 ---
 apiVersion: v1
 kind: Secret

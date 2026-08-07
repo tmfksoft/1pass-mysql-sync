@@ -2,6 +2,7 @@ import "dotenv/config";
 import { loadConfig } from "./config";
 import { fetchMysqlUserEntries } from "./onepassword";
 import { syncMysqlUsers } from "./mysql";
+import { loadStaticSecretData, syncKubernetesSecret } from "./k8s";
 import { logger } from "./logger";
 
 async function main(): Promise<void> {
@@ -35,7 +36,28 @@ async function main(): Promise<void> {
     },
   );
 
-  logger.info("Sync complete", { ...result });
+  logger.info("MySQL sync complete", {
+    synced: result.synced.map((u) => u.username),
+    skipped: result.skipped,
+  });
+
+  if (config.k8s.syncSecrets) {
+    const staticData = loadStaticSecretData(process.env);
+
+    for (const user of result.synced) {
+      try {
+        await syncKubernetesSecret(user, {
+          defaultNamespace: config.k8s.defaultNamespace,
+          staticData,
+        });
+      } catch (error) {
+        logger.error("Failed to sync Kubernetes secret", {
+          username: user.username,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
 }
 
 main().catch((error) => {

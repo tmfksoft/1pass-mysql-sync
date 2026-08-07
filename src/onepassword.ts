@@ -8,6 +8,7 @@ export interface MysqlUserEntry {
   username: string;
   password: string;
   database: string;
+  namespace?: string;
 }
 
 function findField(fields: ItemField[], ...labels: string[]): string | undefined {
@@ -46,6 +47,7 @@ export async function fetchMysqlUserEntries(opts: {
     const username = findField(item.fields, "username") ?? item.title;
     const password = findField(item.fields, "password", "credential");
     const database = findField(item.fields, "database", "db") ?? username;
+    const namespace = findField(item.fields, "namespace");
 
     if (!username || !password) {
       logger.warn("Skipping 1Password item missing username or password", {
@@ -61,6 +63,7 @@ export async function fetchMysqlUserEntries(opts: {
       username,
       password,
       database,
+      namespace,
     });
   }
 

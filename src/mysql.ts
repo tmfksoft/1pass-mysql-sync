@@ -35,9 +35,18 @@ function isProtectedUsername(username: string, connectionOptions: MysqlConnectio
   return PROTECTED_USERNAMES.has(lower) || lower === connectionOptions.username.toLowerCase();
 }
 
+export interface SyncedUser {
+  username: string;
+  password: string;
+  database: string;
+  namespace?: string;
+  itemId: string;
+  itemTitle: string;
+  status: "created" | "updated";
+}
+
 export interface SyncResult {
-  created: string[];
-  updated: string[];
+  synced: SyncedUser[];
   skipped: string[];
 }
 
@@ -63,7 +72,7 @@ export async function syncMysqlUsers(
     multipleStatements: false,
   });
 
-  const result: SyncResult = { created: [], updated: [], skipped: [] };
+  const result: SyncResult = { synced: [], skipped: [] };
 
   try {
     for (const entry of entries) {
@@ -114,7 +123,15 @@ export async function syncMysqlUsers(
         );
         await connection.query("FLUSH PRIVILEGES");
 
-        result.created.push(entry.username);
+        result.synced.push({
+          username: entry.username,
+          password: entry.password,
+          database: entry.database,
+          namespace: entry.namespace,
+          itemId: entry.itemId,
+          itemTitle: entry.itemTitle,
+          status: "created",
+        });
       } else {
         logger.info("Updating password for existing MySQL user", {
           username: entry.username,
@@ -127,7 +144,15 @@ export async function syncMysqlUsers(
           entry.password,
         ]);
 
-        result.updated.push(entry.username);
+        result.synced.push({
+          username: entry.username,
+          password: entry.password,
+          database: entry.database,
+          namespace: entry.namespace,
+          itemId: entry.itemId,
+          itemTitle: entry.itemTitle,
+          status: "updated",
+        });
       }
     }
   } finally {

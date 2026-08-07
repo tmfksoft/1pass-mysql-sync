@@ -12,6 +12,8 @@ from a vault, and reconciles MySQL users against them, then exits.
 - Existing entries: only updates the user's password.
 - Refuses to touch `root` or the admin account used for the connection itself
   (`MYSQL_USERNAME`) unless `MYSQL_ALLOW_PROTECTED_USER_SYNC=true` is set.
+- Optionally mirrors every synced user into a Kubernetes Secret named
+  `mysql-<username>` — see [Kubernetes secret sync](#kubernetes-secret-sync).
 
 ## 1Password item format
 
@@ -24,6 +26,7 @@ via `OP_TAG`) and have these fields:
 | `username` | No | Falls back to the item title if absent |
 | `password` | Yes | The password to set/sync |
 | `database` | No | Falls back to `username` |
+| `namespace` | No | Kubernetes namespace for this user's Secret (only used when secret sync is enabled); falls back to `K8S_DEFAULT_NAMESPACE` |
 
 Usernames and database names must match `^[A-Za-z0-9_]+$` (MySQL identifier
 safety) — usernames up to 32 chars, database names up to 64 chars. Items that
@@ -43,6 +46,34 @@ don't match are logged and skipped, not fatal to the whole run.
 | `MYSQL_SSL` | No | `false` | `true` to require TLS |
 | `MYSQL_USER_HOST` | No | `%` | Host mask granted to synced users |
 | `MYSQL_ALLOW_PROTECTED_USER_SYNC` | No | `false` | `true` to allow syncing `root` or the `MYSQL_USERNAME` admin account |
+| `K8S_SYNC_SECRETS` | No | `false` | `true` to also create/update a Kubernetes Secret per synced user |
+| `K8S_DEFAULT_NAMESPACE` | No | `default` | Namespace for a user's Secret when its item has no `namespace` field |
+| `SECRET_*` | No | | Any var with this prefix is copied (prefix stripped) into every generated Secret — see below |
+
+## Kubernetes secret sync
+
+Set `K8S_SYNC_SECRETS=true` to have every synced user also get a Kubernetes
+`Secret` named `mysql-<username>` (lowercased, underscores become hyphens to
+satisfy Kubernetes naming rules), containing:
+
+- `MYSQL_USERNAME`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` — from the sync itself
+- Any `SECRET_*` environment variable on this service, prefix stripped — e.g.
+  `SECRET_MYSQL_HOST=mariadb.databases.svc.cluster.local` adds `MYSQL_HOST` to
+  the Secret. This lets the Secret point consuming apps at a different
+  host/port than the one this job itself connects through.
+
+The Secret goes to the namespace named in the 1Password item's `namespace`
+field, or `K8S_DEFAULT_NAMESPACE` if unset. Existing Secrets are only ever
+updated (`get` + `update`), never deleted, consistent with the user-sync
+behaviour above.
+
+Connectivity uses the standard kubeconfig resolution (`KubeConfig#loadFromDefault`):
+in-cluster service account credentials when run as the `CronJob`, or your local
+kubeconfig when run with `npm run dev`. The `ServiceAccount` needs `get`,
+`create`, and `update` on `secrets` — see the `Role`/`RoleBinding` in
+[k8s/cronjob.yaml](k8s/cronjob.yaml). That default Role only covers the
+CronJob's own namespace; if any item's `namespace` field targets a different
+namespace, replace it with a `ClusterRole`/`ClusterRoleBinding` instead.
 
 ## Local development
 

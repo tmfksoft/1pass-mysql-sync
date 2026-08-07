@@ -26,6 +26,10 @@ export interface Config {
     defaultUserHost: string;
     allowProtectedUserSync: boolean;
   };
+  k8s: {
+    syncSecrets: boolean;
+    defaultNamespace: string;
+  };
 }
 
 export function loadConfig(): Config {
@@ -43,6 +47,10 @@ export function loadConfig(): Config {
       ssl: optional("MYSQL_SSL", "false").toLowerCase() === "true",
       defaultUserHost: optional("MYSQL_USER_HOST", "%"),
       allowProtectedUserSync: optional("MYSQL_ALLOW_PROTECTED_USER_SYNC", "false").toLowerCase() === "true",
+    },
+    k8s: {
+      syncSecrets: optional("K8S_SYNC_SECRETS", "false").toLowerCase() === "true",
+      defaultNamespace: optional("K8S_DEFAULT_NAMESPACE", "default"),
     },
   };
 }
