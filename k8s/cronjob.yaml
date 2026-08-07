@@ -1,0 +1,40 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: 1pass-mysql-sync
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: 1pass-mysql-sync
+              image: ghcr.io/tmfksoft/1pass-mysql-sync:latest
+              envFrom:
+                - secretRef:
+                    name: 1pass-mysql-sync-secrets
+              env:
+                - name: OP_TAG
+                  value: "mysql-sync"
+                - name: MYSQL_PORT
+                  value: "3306"
+                - name: MYSQL_USER_HOST
+                  value: "%"
+                - name: MYSQL_SSL
+                  value: "false"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: 1pass-mysql-sync-secrets
+type: Opaque
+stringData:
+  OP_SERVICE_ACCOUNT_TOKEN: "changeme"
+  OP_VAULT: "changeme"
+  MYSQL_HOST: "changeme"
+  MYSQL_USERNAME: "changeme"
+  MYSQL_PASSWORD: "changeme"
