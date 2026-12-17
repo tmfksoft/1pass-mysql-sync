@@ -16,8 +16,13 @@ Go and shipped as a single static binary.
 - Each entry is synced on its own. If one fails (e.g. a SQL error), it is
   logged and the rest still sync; the run then exits non-zero so the Job shows
   as failed. A failed Kubernetes Secret write also makes the run exit non-zero.
-- Refuses to touch `root` or the admin account used for the connection itself
-  (`MYSQL_USERNAME`) unless `MYSQL_ALLOW_PROTECTED_USER_SYNC=true` is set.
+- Refuses to touch `root`, the account it logs in as (`MYSQL_USERNAME`), or
+  anything listed in `MYSQL_PROTECTED_USERS`, unless
+  `MYSQL_ALLOW_PROTECTED_USER_SYNC=true` is set. System accounts (`rdsadmin`,
+  `mariadb.sys`, `mysql.sys`, `mysql.session`, `mysql.infoschema`) are never
+  touched, even with that set. See [Protected accounts](#protected-accounts).
+- Every run sets every synced user's password with `ALTER USER`, whether or
+  not it changed.
 - Optionally mirrors every synced user into a Kubernetes Secret named
   `mysql-<username>` — see [Kubernetes secret sync](#kubernetes-secret-sync).
 
@@ -52,7 +57,8 @@ don't match are logged and skipped, not fatal to the whole run.
 | `MYSQL_SSL` | No | `false` | `true` to require TLS, verified against the system CA certificates |
 | `MYSQL_SSL_CA` | No | | Path to a PEM CA bundle to verify the server against instead of the system CAs (e.g. the AWS RDS bundle). Setting it turns TLS on |
 | `MYSQL_USER_HOST` | No | `%` | Host mask granted to synced users |
-| `MYSQL_ALLOW_PROTECTED_USER_SYNC` | No | `false` | `true` to allow syncing `root` or the `MYSQL_USERNAME` admin account |
+| `MYSQL_PROTECTED_USERS` | No | | Comma-separated usernames never to change, in addition to `root` and `MYSQL_USERNAME`. Put your RDS master user here |
+| `MYSQL_ALLOW_PROTECTED_USER_SYNC` | No | `false` | `true` to allow syncing `root`, `MYSQL_USERNAME` and `MYSQL_PROTECTED_USERS` (system accounts are still skipped) |
 | `K8S_SYNC_SECRETS` | No | `false` | `true` to also create/update a Kubernetes Secret per synced user |
 | `K8S_DEFAULT_NAMESPACE` | No | `default` | Namespace for a user's Secret when its item has no `namespace` field |
 | `SECRET_*` | No | | Any var with this prefix is copied (prefix stripped) into every generated Secret — see below |
@@ -70,20 +76,75 @@ start of each run. The integration test has been run against MySQL 8.4 and
 MySQL 8+'s default `caching_sha2_password` authentication works with or
 without TLS.
 
-### Admin account privileges
+**Password history:** because every run re-sets every password, a MySQL server
+with password-reuse rules (`password_history` / `password_reuse_interval`,
+globally or on the user) will reject the unchanged password and that entry
+will fail every run. MariaDB's equivalent (the `password_reuse_check` plugin)
+would do the same if installed. Don't apply reuse rules to synced accounts.
 
-`MYSQL_USERNAME` needs: `CREATE USER`, `SELECT` on `mysql.user`, `CREATE` (for
-new databases), and the ability to grant `ALL PRIVILEGES` on the synced
-databases, which means holding all of those privileges itself `WITH GRANT
-OPTION`. It doesn't need `RELOAD`: the sync doesn't run `FLUSH PRIVILEGES`,
-since account statements take effect immediately. For example:
+### Sync account privileges
+
+Give the sync its own login (e.g. `provisioner`) rather than using the RDS
+master user or `root`. It needs:
+
+- `CREATE USER`, to create users and change their passwords;
+- `SELECT` on `mysql.user`, to check whether a user exists;
+- `CREATE`, to create databases;
+- every privilege that `ALL PRIVILEGES` covers at database level, `WITH GRANT
+  OPTION`, so it can grant `ALL PRIVILEGES` on a synced database.
+
+It doesn't need `RELOAD` (the sync doesn't run `FLUSH PRIVILEGES`; account
+changes take effect immediately) or `SUPER`.
+
+Avoid `GRANT ALL PRIVILEGES ON *.*`: it doesn't work on RDS, because the RDS
+master user doesn't hold `SUPER` and similar privileges to pass on, and it
+gives the sync more than it needs. Use an explicit list instead, run as the
+RDS master user or `root`:
 
 ```sql
-GRANT ALL PRIVILEGES ON *.* TO 'syncadmin'@'%' WITH GRANT OPTION;
-REVOKE RELOAD ON *.* FROM 'syncadmin'@'%';
+CREATE USER 'provisioner'@'%' IDENTIFIED BY '...';
+
+-- MySQL 8.x / 9.x
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER,
+      CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW,
+      CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER
+  ON *.* TO 'provisioner'@'%' WITH GRANT OPTION;
+
+-- MariaDB: the same list plus DELETE HISTORY (10.3.4+), and also
+-- SHOW CREATE ROUTINE on 11.3+
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER,
+      CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW,
+      CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER, CREATE USER,
+      DELETE HISTORY, SHOW CREATE ROUTINE
+  ON *.* TO 'provisioner'@'%' WITH GRANT OPTION;
 ```
 
-On AWS RDS the master user already has what's needed.
+These exact lists were tested with the integration test on MySQL 8.4 and 9.7
+and MariaDB 10.6 and 11.8 (on 10.6, leave out `SHOW CREATE ROUTINE`). If the
+GRANT step fails with "Access denied" on a newer server version, it has added
+a database-level privilege to `ALL PRIVILEGES`; add that to the list.
+
+The global `SELECT`/`INSERT`/... are needed so the sync can grant them on
+databases it creates, which means the sync login can read and change all
+data. Keep its password in the Kubernetes Secret only.
+
+### Protected accounts
+
+`CREATE USER` lets the sync change the password of *any* account, including
+your admins. Without protection, a 1Password item that happens to be titled
+`dbadmin` (or has `username: dbadmin`) would reset the RDS master password on
+the next run. So the sync skips, with a warning:
+
+- `root` and the account it logs in as (`MYSQL_USERNAME`);
+- everything in `MYSQL_PROTECTED_USERS` (comma-separated). **Add your RDS
+  master user and any other admin accounts here**, e.g.
+  `MYSQL_PROTECTED_USERS=dbadmin`;
+- system accounts, always, even with `MYSQL_ALLOW_PROTECTED_USER_SYNC=true`:
+  `rdsadmin` (AWS's own RDS management account), `mariadb.sys`, `mysql.sys`,
+  `mysql.session` and `mysql.infoschema`.
+
+Names are matched case-insensitively. `MYSQL_PROTECTED_USERS` adds to the
+built-in list rather than replacing it.
 
 ### TLS and AWS RDS
 
@@ -126,6 +187,44 @@ items can target any namespace via `namespace`. If every user's secret always
 lands in the CronJob's own namespace, narrow it to a `Role`/`RoleBinding`
 scoped to that namespace instead.
 
+## Upgrading from the TypeScript version
+
+Existing configuration works as-is: same environment variables, defaults,
+manifest, Secret and RBAC. Anyone on `:latest` gets the new version on the
+next run. Things that behave differently:
+
+- **Grants are now applied to existing users, not only new ones.** Each run
+  creates the item's database if it's missing and grants `ALL PRIVILEGES` on
+  it, for every synced user. Before, the `database` field was only used when a
+  user was first created. That's harmless for users this tool created, but
+  check items for accounts that were created by hand and only have their
+  password rotated through 1Password:
+  - with no `database` field, the database defaults to the username, so the
+    user gets a new empty database named after it, with full rights on it;
+  - with a `database` field pointing at a shared database (e.g. a read-only
+    `reporting` user with `database: sales`), the user gets **full rights on
+    that database**.
+
+  Remove the tag from such items, or fix their `database` field, before
+  upgrading.
+- **A failed entry or Secret now fails the Job.** The rest still sync, but the
+  run exits non-zero. Before, failed Secret writes were only logged, and a SQL
+  error on one entry stopped the run for every entry after it.
+- **More accounts are protected.** `rdsadmin`, `mariadb.sys` and MySQL's
+  `mysql.*` system accounts are always skipped, and `MYSQL_PROTECTED_USERS` is
+  new. Add your RDS master user to it.
+- **`FLUSH PRIVILEGES` is gone**, so `RELOAD` can be revoked from the sync
+  login.
+- **Memory:** the 1Password Go SDK runs its core as WebAssembly and uses about
+  190MB at startup. Give the container a limit of 512Mi (as in
+  [k8s/cronjob.yaml](k8s/cronjob.yaml)) and adjust after checking real usage.
+- **Image:** now distroless, running as user 65532, with the binary at
+  `/1pass-mysql-sync`. Only matters if you override `command:` or rely on the
+  old Node image.
+- **Logs:** same JSON shape, but some messages are reworded (e.g. "Found 10
+  entries to sync" is now "Found entries to sync" with a `count` field). Check
+  any alerts that match on message text.
+
 ## Local development
 
 Requires Go 1.27+.
@@ -167,3 +266,8 @@ or add an `imagePullSecrets` entry to the `CronJob`/its `ServiceAccount` if kept
 
 See [k8s/cronjob.yaml](k8s/cronjob.yaml) for an example `CronJob` + `Secret`.
 Runs hourly at minute 0; adjust `spec.schedule` as needed.
+
+The example sets a 256Mi memory request and a 512Mi limit. The 1Password SDK's
+WebAssembly core uses about 190MB at startup, before any items are read, and
+more with large vaults. After the first run, check actual usage (`kubectl top
+pod` while it runs, or your metrics) and adjust.

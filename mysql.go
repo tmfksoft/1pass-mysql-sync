@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,11 +30,33 @@ func validateIdentifier(name, kind string, maxLength int) error {
 	return nil
 }
 
-var protectedUsernames = map[string]bool{"root": true}
+// systemAccounts belong to the server or the cloud provider and are never
+// synced, even with MYSQL_ALLOW_PROTECTED_USER_SYNC=true: changing them breaks
+// the server (MariaDB/MySQL internals) or its management (rdsadmin on AWS RDS).
+var systemAccounts = []string{
+	"rdsadmin",
+	"mariadb.sys",
+	"mysql.sys",
+	"mysql.session",
+	"mysql.infoschema",
+}
 
-func isProtectedUsername(username, adminUsername string) bool {
-	lower := strings.ToLower(username)
-	return protectedUsernames[lower] || lower == strings.ToLower(adminUsername)
+// protection says why username must not be synced: "system" for a system
+// account, "protected" for root, the sync login itself or a name listed in
+// MYSQL_PROTECTED_USERS (unless the override is set), or "" if it may be.
+// Names are compared case-insensitively to err on the side of caution.
+func protection(username string, cfg MySQLConfig) string {
+	matches := func(name string) bool { return strings.EqualFold(name, username) }
+	if slices.ContainsFunc(systemAccounts, matches) {
+		return "system"
+	}
+	if cfg.AllowProtectedUserSync {
+		return ""
+	}
+	if matches("root") || matches(cfg.Username) || slices.ContainsFunc(cfg.ProtectedUsers, matches) {
+		return "protected"
+	}
+	return ""
 }
 
 // buildTLSConfig returns nil when TLS is disabled. With SSLCA set, only the
@@ -166,19 +189,27 @@ func syncUsers(ctx context.Context, db *sql.DB, entries []userEntry, cfg MySQLCo
 	host := cfg.DefaultUserHost
 
 	for _, e := range entries {
+		// Checked before identifier validation so system accounts such as
+		// mariadb.sys are reported as protected, not as invalid names.
+		switch protection(e.Username, cfg) {
+		case "system":
+			slog.Warn("Skipping system account (never synced)",
+				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "username", e.Username)
+			result.Skipped = append(result.Skipped, e.Username)
+			continue
+		case "protected":
+			slog.Warn("Skipping protected username (see MYSQL_PROTECTED_USERS; set MYSQL_ALLOW_PROTECTED_USER_SYNC=true to override)",
+				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "username", e.Username)
+			result.Skipped = append(result.Skipped, e.Username)
+			continue
+		}
+
 		if err := errors.Join(
 			validateIdentifier(e.Username, "username", 32),
 			validateIdentifier(e.Database, "database", 64),
 		); err != nil {
 			slog.Error("Skipping entry with invalid identifier",
 				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "error", err.Error())
-			result.Skipped = append(result.Skipped, e.Username)
-			continue
-		}
-
-		if !cfg.AllowProtectedUserSync && isProtectedUsername(e.Username, cfg.Username) {
-			slog.Warn("Skipping protected username (set MYSQL_ALLOW_PROTECTED_USER_SYNC=true to override)",
-				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "username", e.Username)
 			result.Skipped = append(result.Skipped, e.Username)
 			continue
 		}

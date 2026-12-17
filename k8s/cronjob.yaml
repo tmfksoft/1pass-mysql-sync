@@ -46,6 +46,15 @@ spec:
           containers:
             - name: 1pass-mysql-sync
               image: ghcr.io/tmfksoft/1pass-mysql-sync:latest
+              # The 1Password SDK runs its core as WebAssembly: ~190MB at startup
+              # before any items are read. Check real usage after the first run
+              # (kubectl top pod, or your metrics) and adjust.
+              resources:
+                requests:
+                  memory: 256Mi
+                  cpu: 100m
+                limits:
+                  memory: 512Mi
               envFrom:
                 - secretRef:
                     name: 1pass-mysql-sync-secrets
@@ -58,6 +67,10 @@ spec:
                   value: "%"
                 - name: MYSQL_SSL
                   value: "false"
+                # Accounts the sync must never change, in addition to root and
+                # MYSQL_USERNAME. Put your RDS master user here.
+                # - name: MYSQL_PROTECTED_USERS
+                #   value: "dbadmin"
                 # Optional: trust a specific CA for MySQL TLS, e.g. AWS RDS. Setting
                 # this turns TLS on. Create the ConfigMap first:
                 #   curl -sSLO https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem

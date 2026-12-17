@@ -28,8 +28,12 @@ type MySQLConfig struct {
 	SSL bool
 	// SSLCA is the path to a PEM bundle of CA certificates to trust instead of
 	// the system roots, e.g. the AWS RDS global-bundle.pem.
-	SSLCA                  string
-	DefaultUserHost        string
+	SSLCA           string
+	DefaultUserHost string
+	// ProtectedUsers are extra usernames (from MYSQL_PROTECTED_USERS) that are
+	// never synced unless AllowProtectedUserSync is set, on top of root and
+	// Username. See systemAccounts for those that are never synced at all.
+	ProtectedUsers         []string
 	AllowProtectedUserSync bool
 }
 
@@ -72,6 +76,7 @@ func loadConfig(getenv func(string) string) (Config, error) {
 			Password:               required("MYSQL_PASSWORD"),
 			SSLCA:                  strings.TrimSpace(getenv("MYSQL_SSL_CA")),
 			DefaultUserHost:        optional("MYSQL_USER_HOST", "%"),
+			ProtectedUsers:         splitList(getenv("MYSQL_PROTECTED_USERS")),
 			AllowProtectedUserSync: flag("MYSQL_ALLOW_PROTECTED_USER_SYNC"),
 		},
 		K8s: K8sConfig{
@@ -92,4 +97,11 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.MySQL.Port = port
 
 	return cfg, nil
+}
+
+// splitList splits a comma- or whitespace-separated list, dropping blanks.
+func splitList(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
 }

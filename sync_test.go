@@ -118,9 +118,43 @@ func TestValidateIdentifier(t *testing.T) {
 	}
 }
 
-func TestIsProtectedUsername(t *testing.T) {
-	if !isProtectedUsername("ROOT", "admin") || !isProtectedUsername("Admin", "admin") || isProtectedUsername("app", "admin") {
-		t.Fatal("protected username check wrong")
+func TestProtection(t *testing.T) {
+	cfg := MySQLConfig{Username: "provisioner", ProtectedUsers: []string{"dbadmin", "ops"}}
+	cases := map[string]string{
+		"ROOT":        "protected",
+		"Provisioner": "protected",
+		"dbadmin":     "protected",
+		"OPS":         "protected",
+		"rdsadmin":    "system",
+		"RDSADMIN":    "system",
+		"mariadb.sys": "system",
+		"mysql.sys":   "system",
+		"app":         "",
+	}
+	for name, want := range cases {
+		if got := protection(name, cfg); got != want {
+			t.Errorf("protection(%q) = %q, want %q", name, got, want)
+		}
+	}
+
+	cfg.AllowProtectedUserSync = true
+	if got := protection("dbadmin", cfg); got != "" {
+		t.Errorf("override should allow dbadmin, got %q", got)
+	}
+	if got := protection("rdsadmin", cfg); got != "system" {
+		t.Errorf("override must not allow rdsadmin, got %q", got)
+	}
+}
+
+func TestLoadConfigProtectedUsers(t *testing.T) {
+	env := baseEnv()
+	env["MYSQL_PROTECTED_USERS"] = " dbadmin, ops  backup,,"
+	cfg, err := loadConfig(envFrom(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.MySQL.ProtectedUsers, "|") != "dbadmin|ops|backup" {
+		t.Fatalf("got %q", cfg.MySQL.ProtectedUsers)
 	}
 }
 
