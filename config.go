@@ -33,7 +33,11 @@ type MySQLConfig struct {
 	// ProtectedUsers are extra usernames (from MYSQL_PROTECTED_USERS) that are
 	// never synced unless AllowProtectedUserSync is set, on top of root and
 	// Username. See systemAccounts for those that are never synced at all.
-	ProtectedUsers         []string
+	ProtectedUsers []string
+	// ProtectedDatabases are extra database names (from
+	// MYSQL_PROTECTED_DATABASES) that are never synced, on top of
+	// systemDatabases. There is no override.
+	ProtectedDatabases     []string
 	AllowProtectedUserSync bool
 }
 
@@ -77,6 +81,7 @@ func loadConfig(getenv func(string) string) (Config, error) {
 			SSLCA:                  strings.TrimSpace(getenv("MYSQL_SSL_CA")),
 			DefaultUserHost:        optional("MYSQL_USER_HOST", "%"),
 			ProtectedUsers:         splitList(getenv("MYSQL_PROTECTED_USERS")),
+			ProtectedDatabases:     splitList(getenv("MYSQL_PROTECTED_DATABASES")),
 			AllowProtectedUserSync: flag("MYSQL_ALLOW_PROTECTED_USER_SYNC"),
 		},
 		K8s: K8sConfig{

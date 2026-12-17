@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/pem"
 	"math/big"
 	"os"
@@ -212,4 +214,52 @@ func selfSignedPEM(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestIsProtectedDatabase(t *testing.T) {
+	cfg := MySQLConfig{ProtectedDatabases: []string{"billing"}}
+	for _, db := range []string{"mysql", "MySQL", "sys", "performance_schema", "information_schema", "Billing"} {
+		if !isProtectedDatabase(db, cfg) {
+			t.Errorf("%q should be protected", db)
+		}
+	}
+	for _, db := range []string{"app", "mysq_", "mysql_app", "sys_app"} {
+		if isProtectedDatabase(db, cfg) {
+			t.Errorf("%q should not be protected", db)
+		}
+	}
+}
+
+func TestGrantDatabase(t *testing.T) {
+	cases := map[string]string{
+		"app":    "`app`",
+		"mysq_":  "`mysq\\_`",
+		"my_app": "`my\\_app`",
+	}
+	for in, want := range cases {
+		if got := grantDatabase(in, true); got != want {
+			t.Errorf("grantDatabase(%q, true) = %s, want %s", in, got, want)
+		}
+	}
+	if got := grantDatabase("my_app", false); got != "`my_app`" {
+		t.Errorf("grantDatabase with partial_revokes = %s, want `my_app`", got)
+	}
+}
+
+func TestSyncUsersRejectsProtectedDatabase(t *testing.T) {
+	called := false
+	orig := syncOne
+	syncOne = func(context.Context, *sql.DB, userEntry, string) (string, error) {
+		called = true
+		return "created", nil
+	}
+	t.Cleanup(func() { syncOne = orig })
+
+	res := syncUsers(context.Background(), nil, []userEntry{
+		{Username: "evil", Database: "mysql"},
+		{Username: "evil2", Database: "SYS"},
+	}, MySQLConfig{Username: "provisioner", DefaultUserHost: "%"})
+	if called || len(res.Synced) != 0 || strings.Join(res.Failed, ",") != "evil,evil2" {
+		t.Fatalf("called=%v synced=%v failed=%v", called, res.Synced, res.Failed)
+	}
 }

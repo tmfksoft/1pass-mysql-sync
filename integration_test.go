@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net"
 	"os"
 	"strconv"
@@ -43,7 +44,7 @@ func TestIntegrationSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	t.Logf("server version: %s", serverVersion(ctx, db))
+	t.Logf("server version: %s, GRANT wildcards active: %v", serverVersion(ctx, db), grantWildcardsActive(ctx, db))
 	if cfg.SSL {
 		var cipher, name string
 		db.QueryRowContext(ctx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").Scan(&name, &cipher)
@@ -54,10 +55,10 @@ func TestIntegrationSync(t *testing.T) {
 	}
 
 	cleanup := func() {
-		for _, u := range []string{"it_alpha", "it_beta", "it_broken"} {
+		for _, u := range []string{"it_alpha", "it_beta", "it_broken", "it_wild", "it_sysdb"} {
 			db.ExecContext(ctx, "DROP USER IF EXISTS ?@'%'", u)
 		}
-		for _, d := range []string{"it_alpha", "it_beta"} {
+		for _, d := range []string{"it_alpha", "it_beta", "mysq_"} {
 			db.ExecContext(ctx, "DROP DATABASE IF EXISTS "+quoteIdentifier(d))
 		}
 	}
@@ -66,24 +67,42 @@ func TestIntegrationSync(t *testing.T) {
 
 	entries := []userEntry{
 		{ItemTitle: "alpha", Username: "it_alpha", Password: "Alpha-pass-1!", Database: "it_alpha"},
-		// Fails on CREATE DATABASE (system schema): must not stop the entries after it.
-		{ItemTitle: "broken", Username: "it_broken", Password: "Broken-pass-1!", Database: "information_schema"},
+		// Forced SQL-stage failure (below): must not stop the entries after it.
+		{ItemTitle: "broken", Username: "it_broken", Password: "Broken-pass-1!", Database: "it_broken"},
 		{ItemTitle: "beta", Username: "it_beta", Password: "Beta-pass-'quote\\1!", Database: "it_beta"},
+		// "_" is a GRANT wildcard: unescaped, ALL ON `mysq_`.* would cover `mysql`.
+		{ItemTitle: "wild", Username: "it_wild", Password: "Wild-pass-1!", Database: "mysq_"},
+		// System database: refused before any SQL runs.
+		{ItemTitle: "sysdb", Username: "it_sysdb", Password: "Sysdb-pass-1!", Database: "mysql"},
 	}
+	orig := syncOne
+	syncOne = func(ctx context.Context, db *sql.DB, e userEntry, host string) (string, error) {
+		if e.Username == "it_broken" {
+			return "", errors.New("forced failure")
+		}
+		return orig(ctx, db, e, host)
+	}
+	t.Cleanup(func() { syncOne = orig })
+	defer assertNoSystemAccess(t, cfg, "it_wild", "Wild-pass-1!")
 
 	res := syncUsers(ctx, db, entries, cfg)
-	if len(res.Synced) != 2 || res.Synced[0].Status != "created" || res.Synced[1].Status != "created" {
+	if len(res.Synced) != 3 || res.Synced[0].Status != "created" || res.Synced[1].Status != "created" {
 		t.Fatalf("first run: synced=%+v failed=%v", res.Synced, res.Failed)
 	}
-	if len(res.Failed) != 1 || res.Failed[0] != "it_broken" {
-		t.Fatalf("first run: failed=%v, want [it_broken]", res.Failed)
+	if strings.Join(res.Failed, ",") != "it_broken,it_sysdb" {
+		t.Fatalf("first run: failed=%v, want [it_broken it_sysdb]", res.Failed)
+	}
+	var sysdbUsers int
+	db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mysql.user WHERE User = 'it_sysdb'").Scan(&sysdbUsers)
+	if sysdbUsers != 0 {
+		t.Fatal("it_sysdb was created despite targeting the mysql database")
 	}
 	assertLogin(t, cfg, "it_alpha", "Alpha-pass-1!", "it_alpha")
 	assertLogin(t, cfg, "it_beta", "Beta-pass-'quote\\1!", "it_beta")
 
 	// Someone revokes alpha's grants and drops beta's database; 1Password
 	// rotates alpha's password. The next run should put everything back.
-	if _, err := db.ExecContext(ctx, "REVOKE ALL PRIVILEGES ON `it_alpha`.* FROM 'it_alpha'@'%'"); err != nil {
+	if _, err := db.ExecContext(ctx, "REVOKE ALL PRIVILEGES ON "+grantDatabase("it_alpha", grantWildcardsActive(ctx, db))+".* FROM 'it_alpha'@'%'"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, "DROP DATABASE `it_beta`"); err != nil {
@@ -92,7 +111,7 @@ func TestIntegrationSync(t *testing.T) {
 	entries[0].Password = "Alpha-pass-2!"
 
 	res = syncUsers(ctx, db, entries, cfg)
-	if len(res.Synced) != 2 || res.Synced[0].Status != "updated" || res.Synced[1].Status != "updated" {
+	if len(res.Synced) != 3 || res.Synced[0].Status != "updated" || res.Synced[1].Status != "updated" {
 		t.Fatalf("second run: synced=%+v failed=%v", res.Synced, res.Failed)
 	}
 	assertLogin(t, cfg, "it_alpha", "Alpha-pass-2!", "it_alpha")
@@ -120,5 +139,27 @@ func assertLogin(t *testing.T, admin MySQLConfig, user, password, database strin
 	defer db.Close()
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS t (id INT)"); err != nil && !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("%s cannot use %s: %v", user, database, err)
+	}
+}
+
+// assertNoSystemAccess checks a synced user cannot read the account table.
+func assertNoSystemAccess(t *testing.T, admin MySQLConfig, user, password string) {
+	t.Helper()
+	c := mysql.NewConfig()
+	c.Net = "tcp"
+	c.Addr = net.JoinHostPort(admin.Host, strconv.Itoa(admin.Port))
+	c.User, c.Passwd = user, password
+	c.TLS, _ = buildTLSConfig(admin)
+	connector, err := mysql.NewConnector(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM mysql.user").Scan(&n); err == nil {
+		t.Errorf("%s can read mysql.user (%d rows): GRANT wildcard not escaped", user, n)
+	} else {
+		t.Logf("%s denied on mysql.user as expected: %v", user, err)
 	}
 }

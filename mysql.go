@@ -41,6 +41,47 @@ var systemAccounts = []string{
 	"mysql.infoschema",
 }
 
+// systemDatabases hold the server's own data (mysql holds every account and
+// its privileges), so granting a synced user rights on them would make it an
+// admin. They are never synced; MYSQL_PROTECTED_DATABASES adds to this list.
+var systemDatabases = []string{
+	"mysql",
+	"sys",
+	"performance_schema",
+	"information_schema",
+}
+
+// isProtectedDatabase compares case-insensitively, since servers with
+// lower_case_table_names set treat MYSQL and mysql as the same database.
+func isProtectedDatabase(name string, cfg MySQLConfig) bool {
+	matches := func(db string) bool { return strings.EqualFold(db, name) }
+	return slices.ContainsFunc(systemDatabases, matches) || slices.ContainsFunc(cfg.ProtectedDatabases, matches)
+}
+
+// grantWildcardsActive reports whether GRANT treats "_" and "%" in database
+// names as wildcards. They are on MariaDB and on MySQL by default; MySQL with
+// partial_revokes=ON (8.0.16+) treats them literally instead. MariaDB has no
+// partial_revokes variable, so a failed lookup means wildcards are active.
+func grantWildcardsActive(ctx context.Context, db *sql.DB) bool {
+	var partialRevokes int
+	if err := db.QueryRowContext(ctx, "SELECT @@GLOBAL.partial_revokes").Scan(&partialRevokes); err != nil {
+		return true
+	}
+	return partialRevokes == 0
+}
+
+// grantDatabase quotes a database name for the ON clause of GRANT. When GRANT
+// treats "_" and "%" as wildcards they are escaped: unescaped,
+// GRANT ... ON `mysq_`.* would also cover the mysql system database. When it
+// doesn't (partial_revokes=ON), escaping would make the backslash part of the
+// name, so the name is used as-is.
+func grantDatabase(name string, wildcards bool) string {
+	if wildcards {
+		name = strings.NewReplacer("_", `\_`, "%", `\%`).Replace(name)
+	}
+	return quoteIdentifier(name)
+}
+
 // protection says why username must not be synced: "system" for a system
 // account, "protected" for root, the sync login itself or a name listed in
 // MYSQL_PROTECTED_USERS (unless the override is set), or "" if it may be.
@@ -156,9 +197,7 @@ func syncUser(ctx context.Context, db *sql.DB, e userEntry, host string) (status
 	if err != nil {
 		return "", fmt.Errorf("checking whether user exists: %w", err)
 	}
-	dbIdent := quoteIdentifier(e.Database)
-
-	if _, err := db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+dbIdent); err != nil {
+	if _, err := db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+quoteIdentifier(e.Database)); err != nil {
 		return "", fmt.Errorf("creating database: %w", err)
 	}
 
@@ -176,11 +215,14 @@ func syncUser(ctx context.Context, db *sql.DB, e userEntry, host string) (status
 		status = "updated"
 	}
 
-	if _, err := db.ExecContext(ctx, "GRANT ALL PRIVILEGES ON "+dbIdent+".* TO ?@?", e.Username, host); err != nil {
+	if _, err := db.ExecContext(ctx, "GRANT ALL PRIVILEGES ON "+grantDatabase(e.Database, grantWildcardsActive(ctx, db))+".* TO ?@?", e.Username, host); err != nil {
 		return "", fmt.Errorf("granting privileges: %w", err)
 	}
 	return status, nil
 }
+
+// syncOne is syncUser, replaceable in tests to force a failure.
+var syncOne = syncUser
 
 // syncUsers syncs each entry independently: one entry failing is logged and
 // recorded in Failed, and the remaining entries are still processed.
@@ -214,7 +256,15 @@ func syncUsers(ctx context.Context, db *sql.DB, entries []userEntry, cfg MySQLCo
 			continue
 		}
 
-		status, err := syncUser(ctx, db, e, host)
+		if isProtectedDatabase(e.Database, cfg) {
+			// A mistake or an attempt to gain admin rights: fail the run so it's noticed.
+			slog.Error("Refusing entry that targets a protected database (see MYSQL_PROTECTED_DATABASES)",
+				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "username", e.Username, "database", e.Database)
+			result.Failed = append(result.Failed, e.Username)
+			continue
+		}
+
+		status, err := syncOne(ctx, db, e, host)
 		if err != nil {
 			slog.Error("Failed to sync MySQL user",
 				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "username", e.Username, "error", err.Error())

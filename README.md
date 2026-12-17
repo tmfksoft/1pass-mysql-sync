@@ -20,7 +20,11 @@ Go and shipped as a single static binary.
   anything listed in `MYSQL_PROTECTED_USERS`, unless
   `MYSQL_ALLOW_PROTECTED_USER_SYNC=true` is set. System accounts (`rdsadmin`,
   `mariadb.sys`, `mysql.sys`, `mysql.session`, `mysql.infoschema`) are never
-  touched, even with that set. See [Protected accounts](#protected-accounts).
+  touched, even with that set.
+- Refuses any item whose database is a system database (`mysql`, `sys`,
+  `performance_schema`, `information_schema`) or is listed in
+  `MYSQL_PROTECTED_DATABASES`, and fails the run so it gets noticed. See
+  [Protected accounts and databases](#protected-accounts-and-databases).
 - Every run sets every synced user's password with `ALTER USER`, whether or
   not it changed.
 - Optionally mirrors every synced user into a Kubernetes Secret named
@@ -58,6 +62,7 @@ don't match are logged and skipped, not fatal to the whole run.
 | `MYSQL_SSL_CA` | No | | Path to a PEM CA bundle to verify the server against instead of the system CAs (e.g. the AWS RDS bundle). Setting it turns TLS on |
 | `MYSQL_USER_HOST` | No | `%` | Host mask granted to synced users |
 | `MYSQL_PROTECTED_USERS` | No | | Comma-separated usernames never to change, in addition to `root` and `MYSQL_USERNAME`. Put your RDS master user here |
+| `MYSQL_PROTECTED_DATABASES` | No | | Comma-separated database names no item may target, in addition to `mysql`, `sys`, `performance_schema` and `information_schema`. No override |
 | `MYSQL_ALLOW_PROTECTED_USER_SYNC` | No | `false` | `true` to allow syncing `root`, `MYSQL_USERNAME` and `MYSQL_PROTECTED_USERS` (system accounts are still skipped) |
 | `K8S_SYNC_SECRETS` | No | `false` | `true` to also create/update a Kubernetes Secret per synced user |
 | `K8S_DEFAULT_NAMESPACE` | No | `default` | Namespace for a user's Secret when its item has no `namespace` field |
@@ -128,7 +133,15 @@ The global `SELECT`/`INSERT`/... are needed so the sync can grant them on
 databases it creates, which means the sync login can read and change all
 data. Keep its password in the Kubernetes Secret only.
 
-### Protected accounts
+### Who can write to the vault
+
+Anyone who can add or edit a tagged item in the vault can create database
+users, set their passwords and choose which database they get full rights
+on, with the sync login's privileges behind it. Limit write access to that
+vault to people you'd trust with the sync login itself. The 1Password service
+account used by the sync only needs read access.
+
+### Protected accounts and databases
 
 `CREATE USER` lets the sync change the password of *any* account, including
 your admins. Without protection, a 1Password item that happens to be titled
@@ -145,6 +158,25 @@ the next run. So the sync skips, with a warning:
 
 Names are matched case-insensitively. `MYSQL_PROTECTED_USERS` adds to the
 built-in list rather than replacing it.
+
+The same applies to databases. The sync login holds its privileges on `*.*`,
+so an item with `database: mysql` would otherwise get `ALL PRIVILEGES` on the
+`mysql` system database, which stores every account and its privileges, and
+that user could make itself an admin. So an item is refused, with an error,
+and the run fails, if its database is:
+
+- a system database: `mysql`, `sys`, `performance_schema` or
+  `information_schema`; or
+- listed in `MYSQL_PROTECTED_DATABASES` (comma-separated), e.g. shared
+  databases no synced user should ever own.
+
+There's no override for these. Names are matched case-insensitively.
+
+In `GRANT`, `_` and `%` in a database name are wildcards, so
+`GRANT ALL ON mysq_.*` would also cover `mysql`. The sync escapes them, so
+each user gets rights on exactly the database named in its item. On MySQL
+with `partial_revokes=ON`, which treats them literally anyway, it detects
+that and doesn't escape.
 
 ### TLS and AWS RDS
 
@@ -213,6 +245,26 @@ next run. Things that behave differently:
 - **More accounts are protected.** `rdsadmin`, `mariadb.sys` and MySQL's
   `mysql.*` system accounts are always skipped, and `MYSQL_PROTECTED_USERS` is
   new. Add your RDS master user to it.
+- **System databases are refused.** Items targeting `mysql`, `sys`,
+  `performance_schema` or `information_schema` now fail instead of being
+  granted. `MYSQL_PROTECTED_DATABASES` is new.
+- **Grants are now exact.** Earlier versions (including the TypeScript one)
+  granted on the database name unescaped, so `_` acted as a wildcard: a user
+  synced with `database: my_app` also had rights on any database matching
+  `my?app`. The new version adds an exact grant next to the old one but
+  doesn't remove the old one. To check whether any old grant covers a system
+  database, run this as an admin:
+
+  ```sql
+  SELECT User, Host, Db FROM mysql.db
+  WHERE 'mysql' LIKE Db OR 'sys' LIKE Db
+     OR 'performance_schema' LIKE Db OR 'information_schema' LIKE Db;
+  ```
+
+  On MySQL, rows for `mysql.session` and `mysql.sys` are normal. Any other row
+  should be revoked (``REVOKE ALL PRIVILEGES ON `<Db>`.* FROM '<User>'@'<Host>'``).
+  You can also tidy up the old, wider grants: `SHOW GRANTS` lists them as
+  `` `my_app` `` next to the new `` `my\_app` ``.
 - **`FLUSH PRIVILEGES` is gone**, so `RELOAD` can be revoked from the sync
   login.
 - **Memory:** the 1Password Go SDK runs its core as WebAssembly and uses about
