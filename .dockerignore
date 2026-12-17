@@ -1,7 +1,7 @@
-node_modules
-dist
 .env
 .env.*
 !.env.example
 .git
 *.log
+*.pem
+/1pass-mysql-sync

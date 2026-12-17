@@ -58,6 +58,13 @@ spec:
                   value: "%"
                 - name: MYSQL_SSL
                   value: "false"
+                # Optional: trust a specific CA for MySQL TLS, e.g. AWS RDS. Setting
+                # this turns TLS on. Create the ConfigMap first:
+                #   curl -sSLO https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+                #   kubectl create configmap rds-ca-bundle --from-file=global-bundle.pem
+                # then uncomment this, the volumeMounts below and the volumes block.
+                # - name: MYSQL_SSL_CA
+                #   value: "/etc/mysql-ca/global-bundle.pem"
                 # Optional: mirror synced users into `mysql-<username>` Secrets.
                 # - name: K8S_SYNC_SECRETS
                 #   value: "true"
@@ -70,6 +77,14 @@ spec:
                 #   value: "mariadb.databases.svc.cluster.local"
                 # - name: SECRET_MYSQL_PORT
                 #   value: "3306"
+              # volumeMounts:
+              #   - name: mysql-ca
+              #     mountPath: /etc/mysql-ca
+              #     readOnly: true
+          # volumes:
+          #   - name: mysql-ca
+          #     configMap:
+          #       name: rds-ca-bundle
 ---
 apiVersion: v1
 kind: Secret
