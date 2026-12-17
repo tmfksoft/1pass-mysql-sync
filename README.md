@@ -172,11 +172,17 @@ and the run fails, if its database is:
 
 There's no override for these. Names are matched case-insensitively.
 
+**On AWS RDS**, also protect `innodb` and `tmp`, which show up as databases on
+some RDS engines: `MYSQL_PROTECTED_DATABASES=innodb,tmp` (plus any shared
+databases of your own). They're left out of the built-in list because on
+other servers they're ordinary names someone might use.
+
 In `GRANT`, `_` and `%` in a database name are wildcards, so
 `GRANT ALL ON mysq_.*` would also cover `mysql`. The sync escapes them, so
 each user gets rights on exactly the database named in its item. On MySQL
 with `partial_revokes=ON`, which treats them literally anyway, it detects
-that and doesn't escape.
+that and doesn't escape. The setting is checked once at the start of each run
+and logged (`grantWildcards`) along with the server version.
 
 ### TLS and AWS RDS
 
@@ -252,8 +258,11 @@ next run. Things that behave differently:
   granted on the database name unescaped, so `_` acted as a wildcard: a user
   synced with `database: my_app` also had rights on any database matching
   `my?app`. The new version adds an exact grant next to the old one but
-  doesn't remove the old one. To check whether any old grant covers a system
-  database, run this as an admin:
+  doesn't remove the old one, in case something relies on it. Instead, each
+  run logs a warning for every synced user that still has one ("Old wildcard
+  grant still present"), including the `REVOKE` statement to run, until
+  it's revoked. That only covers users still in 1Password, so also check
+  whether any old grant covers a system database, by running this as an admin:
 
   ```sql
   SELECT User, Host, Db FROM mysql.db
@@ -263,8 +272,6 @@ next run. Things that behave differently:
 
   On MySQL, rows for `mysql.session` and `mysql.sys` are normal. Any other row
   should be revoked (``REVOKE ALL PRIVILEGES ON `<Db>`.* FROM '<User>'@'<Host>'``).
-  You can also tidy up the old, wider grants: `SHOW GRANTS` lists them as
-  `` `my_app` `` next to the new `` `my\_app` ``.
 - **`FLUSH PRIVILEGES` is gone**, so `RELOAD` can be revoked from the sync
   login.
 - **Memory:** the 1Password Go SDK runs its core as WebAssembly and uses about

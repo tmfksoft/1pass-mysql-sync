@@ -49,9 +49,10 @@ func run() int {
 		return 1
 	}
 	defer db.Close()
-	slog.Info("Connected to database server", "version", serverVersion(ctx, db), "tls", cfg.MySQL.SSL)
+	server := detectServer(ctx, db)
+	slog.Info("Connected to database server", "version", server.Version, "tls", cfg.MySQL.SSL, "grantWildcards", server.GrantWildcards)
 
-	result := syncUsers(ctx, db, entries, cfg.MySQL)
+	result := syncUsers(ctx, db, server, entries, cfg.MySQL)
 	result.Failed = append(fetchFailed, result.Failed...)
 
 	synced := make([]string, len(result.Synced))

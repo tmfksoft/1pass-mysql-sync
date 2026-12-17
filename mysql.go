@@ -153,13 +153,21 @@ func openMySQL(ctx context.Context, cfg MySQLConfig) (*sql.DB, error) {
 	return db, nil
 }
 
-// serverVersion returns e.g. "8.4.3" or "11.4.2-MariaDB", for logging.
-func serverVersion(ctx context.Context, db *sql.DB) string {
+// serverInfo is looked up once per run; neither value changes mid-run.
+type serverInfo struct {
+	Version string // e.g. "8.4.3" or "11.4.2-MariaDB", for logging
+	// GrantWildcards is true when GRANT treats "_" and "%" in database names
+	// as wildcards; see grantWildcardsActive.
+	GrantWildcards bool
+}
+
+func detectServer(ctx context.Context, db *sql.DB) serverInfo {
+	info := serverInfo{Version: "unknown", GrantWildcards: grantWildcardsActive(ctx, db)}
 	var v string
-	if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&v); err != nil {
-		return "unknown"
+	if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&v); err == nil {
+		info.Version = v
 	}
-	return v
+	return info
 }
 
 type syncedUser struct {
@@ -192,7 +200,7 @@ func userExists(ctx context.Context, db *sql.DB, username, host string) (bool, e
 // a run that failed halfway (e.g. user created, GRANT failed) is finished off.
 // No FLUSH PRIVILEGES is needed: account-management statements take effect
 // immediately on both MySQL and MariaDB.
-func syncUser(ctx context.Context, db *sql.DB, e userEntry, host string) (status string, err error) {
+func syncUser(ctx context.Context, db *sql.DB, server serverInfo, e userEntry, host string) (status string, err error) {
 	exists, err := userExists(ctx, db, e.Username, host)
 	if err != nil {
 		return "", fmt.Errorf("checking whether user exists: %w", err)
@@ -215,10 +223,45 @@ func syncUser(ctx context.Context, db *sql.DB, e userEntry, host string) (status
 		status = "updated"
 	}
 
-	if _, err := db.ExecContext(ctx, "GRANT ALL PRIVILEGES ON "+grantDatabase(e.Database, grantWildcardsActive(ctx, db))+".* TO ?@?", e.Username, host); err != nil {
+	if _, err := db.ExecContext(ctx, "GRANT ALL PRIVILEGES ON "+grantDatabase(e.Database, server.GrantWildcards)+".* TO ?@?", e.Username, host); err != nil {
 		return "", fmt.Errorf("granting privileges: %w", err)
 	}
+
+	warnIfWideGrant(ctx, db, server, e, host)
 	return status, nil
+}
+
+// warnIfWideGrant logs a warning, every run until it's revoked, when the user
+// still has an unescaped grant left by an earlier version of this tool, which
+// also covers databases with similar names (my_app matches myXapp). The sync
+// never revokes it itself, in case someone relies on it.
+func warnIfWideGrant(ctx context.Context, db *sql.DB, server serverInfo, e userEntry, host string) {
+	if !server.GrantWildcards || !strings.ContainsAny(e.Database, "_%") {
+		return // the unescaped name is the exact grant here
+	}
+	wide, err := hasWideGrant(ctx, db, e.Username, host, e.Database)
+	if err != nil {
+		slog.Warn("Could not check for an old wildcard grant",
+			"username", e.Username, "database", e.Database, "error", err.Error())
+		return
+	}
+	if wide {
+		slog.Warn("Old wildcard grant still present: it also covers databases with similar names, revoke it",
+			"username", e.Username, "database", e.Database,
+			"revoke", fmt.Sprintf("REVOKE ALL PRIVILEGES ON `%s`.* FROM '%s'@'%s';", e.Database, e.Username, host))
+	}
+}
+
+// hasWideGrant reports whether username@host has a database-level grant
+// stored under the unescaped database name, i.e. a wildcard pattern.
+func hasWideGrant(ctx context.Context, db *sql.DB, username, host, database string) (bool, error) {
+	var one int
+	err := db.QueryRowContext(ctx,
+		"SELECT 1 FROM mysql.db WHERE User = ? AND Host = ? AND Db = ? LIMIT 1", username, host, database).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // syncOne is syncUser, replaceable in tests to force a failure.
@@ -226,7 +269,7 @@ var syncOne = syncUser
 
 // syncUsers syncs each entry independently: one entry failing is logged and
 // recorded in Failed, and the remaining entries are still processed.
-func syncUsers(ctx context.Context, db *sql.DB, entries []userEntry, cfg MySQLConfig) syncResult {
+func syncUsers(ctx context.Context, db *sql.DB, server serverInfo, entries []userEntry, cfg MySQLConfig) syncResult {
 	var result syncResult
 	host := cfg.DefaultUserHost
 
@@ -264,7 +307,7 @@ func syncUsers(ctx context.Context, db *sql.DB, entries []userEntry, cfg MySQLCo
 			continue
 		}
 
-		status, err := syncOne(ctx, db, e, host)
+		status, err := syncOne(ctx, db, server, e, host)
 		if err != nil {
 			slog.Error("Failed to sync MySQL user",
 				"itemId", e.ItemID, "itemTitle", e.ItemTitle, "username", e.Username, "error", err.Error())

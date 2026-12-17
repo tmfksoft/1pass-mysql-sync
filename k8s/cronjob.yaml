@@ -72,9 +72,10 @@ spec:
                 # - name: MYSQL_PROTECTED_USERS
                 #   value: "dbadmin"
                 # Databases no item may target, in addition to the system ones
-                # (mysql, sys, performance_schema, information_schema).
+                # (mysql, sys, performance_schema, information_schema). On RDS,
+                # include innodb and tmp.
                 # - name: MYSQL_PROTECTED_DATABASES
-                #   value: "billing"
+                #   value: "innodb,tmp"
                 # Optional: trust a specific CA for MySQL TLS, e.g. AWS RDS. Setting
                 # this turns TLS on. Create the ConfigMap first:
                 #   curl -sSLO https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem

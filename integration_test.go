@@ -44,7 +44,8 @@ func TestIntegrationSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	t.Logf("server version: %s, GRANT wildcards active: %v", serverVersion(ctx, db), grantWildcardsActive(ctx, db))
+	server := detectServer(ctx, db)
+	t.Logf("server version: %s, GRANT wildcards active: %v", server.Version, server.GrantWildcards)
 	if cfg.SSL {
 		var cipher, name string
 		db.QueryRowContext(ctx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").Scan(&name, &cipher)
@@ -76,16 +77,16 @@ func TestIntegrationSync(t *testing.T) {
 		{ItemTitle: "sysdb", Username: "it_sysdb", Password: "Sysdb-pass-1!", Database: "mysql"},
 	}
 	orig := syncOne
-	syncOne = func(ctx context.Context, db *sql.DB, e userEntry, host string) (string, error) {
+	syncOne = func(ctx context.Context, db *sql.DB, server serverInfo, e userEntry, host string) (string, error) {
 		if e.Username == "it_broken" {
 			return "", errors.New("forced failure")
 		}
-		return orig(ctx, db, e, host)
+		return orig(ctx, db, server, e, host)
 	}
 	t.Cleanup(func() { syncOne = orig })
 	defer assertNoSystemAccess(t, cfg, "it_wild", "Wild-pass-1!")
 
-	res := syncUsers(ctx, db, entries, cfg)
+	res := syncUsers(ctx, db, server, entries, cfg)
 	if len(res.Synced) != 3 || res.Synced[0].Status != "created" || res.Synced[1].Status != "created" {
 		t.Fatalf("first run: synced=%+v failed=%v", res.Synced, res.Failed)
 	}
@@ -102,7 +103,7 @@ func TestIntegrationSync(t *testing.T) {
 
 	// Someone revokes alpha's grants and drops beta's database; 1Password
 	// rotates alpha's password. The next run should put everything back.
-	if _, err := db.ExecContext(ctx, "REVOKE ALL PRIVILEGES ON "+grantDatabase("it_alpha", grantWildcardsActive(ctx, db))+".* FROM 'it_alpha'@'%'"); err != nil {
+	if _, err := db.ExecContext(ctx, "REVOKE ALL PRIVILEGES ON "+grantDatabase("it_alpha", server.GrantWildcards)+".* FROM 'it_alpha'@'%'"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, "DROP DATABASE `it_beta`"); err != nil {
@@ -110,12 +111,27 @@ func TestIntegrationSync(t *testing.T) {
 	}
 	entries[0].Password = "Alpha-pass-2!"
 
-	res = syncUsers(ctx, db, entries, cfg)
+	res = syncUsers(ctx, db, server, entries, cfg)
 	if len(res.Synced) != 3 || res.Synced[0].Status != "updated" || res.Synced[1].Status != "updated" {
 		t.Fatalf("second run: synced=%+v failed=%v", res.Synced, res.Failed)
 	}
 	assertLogin(t, cfg, "it_alpha", "Alpha-pass-2!", "it_alpha")
 	assertLogin(t, cfg, "it_beta", "Beta-pass-'quote\\1!", "it_beta")
+
+	// Old wildcard grants (as left by earlier versions) are detected; the
+	// sync's own exact grant is not mistaken for one.
+	if server.GrantWildcards {
+		if wide, err := hasWideGrant(ctx, db, "it_alpha", "%", "it_alpha"); err != nil || wide {
+			t.Fatalf("exact grant reported as wide: %v, %v", wide, err)
+		}
+		if _, err := db.ExecContext(ctx, "GRANT ALL PRIVILEGES ON `it_alpha`.* TO 'it_alpha'@'%'"); err != nil {
+			t.Fatal(err)
+		}
+		if wide, err := hasWideGrant(ctx, db, "it_alpha", "%", "it_alpha"); err != nil || !wide {
+			t.Fatalf("old wildcard grant not detected: %v, %v", wide, err)
+		}
+		syncUsers(ctx, db, server, entries[:1], cfg) // logs the warning
+	}
 }
 
 // assertLogin connects as the synced user and checks it can create a table in

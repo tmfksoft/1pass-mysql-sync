@@ -249,13 +249,13 @@ func TestGrantDatabase(t *testing.T) {
 func TestSyncUsersRejectsProtectedDatabase(t *testing.T) {
 	called := false
 	orig := syncOne
-	syncOne = func(context.Context, *sql.DB, userEntry, string) (string, error) {
+	syncOne = func(context.Context, *sql.DB, serverInfo, userEntry, string) (string, error) {
 		called = true
 		return "created", nil
 	}
 	t.Cleanup(func() { syncOne = orig })
 
-	res := syncUsers(context.Background(), nil, []userEntry{
+	res := syncUsers(context.Background(), nil, serverInfo{GrantWildcards: true}, []userEntry{
 		{Username: "evil", Database: "mysql"},
 		{Username: "evil2", Database: "SYS"},
 	}, MySQLConfig{Username: "provisioner", DefaultUserHost: "%"})
